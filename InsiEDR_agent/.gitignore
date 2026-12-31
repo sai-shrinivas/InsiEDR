@@ -1,0 +1,59 @@
+# Byte-compiled / optimized / DLL files
+__pycache__/
+*.cpython-*.pyc
+*.pyc
+
+# Caches and tests
+.pytest_cache/
+.coverage
+htmlcov/
+
+# Virtual Environments
+.venv/
+venv/
+env/
+ENV/
+
+# Build artifacts
+build/
+dist/
+*.zip
+
+# Local environment variables and sensitive configs
+.env
+.env.local
+.env.*.local
+insiedr_agent.ini
+agent_config.json
+!agent_config.json.example
+
+# Agent Local Queue and Logs
+agent_queue/
+.insiedr_queue/
+/queue/
+*.log
+logs/
+
+# IDE / Editor noise
+.vscode/
+.idea/
+*.sublime-project
+*.sublime-workspace
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Rust build artifacts
+target/
+
+# Local SQLite spool databases
+spool.db
+spool.db-shm
+spool.db-wal
+*.db-shm
+*.db-wal
+
+# Site AES key and tokens shipped beside install.bat, never committed
+site.key
+agent.token
+enrollment.token

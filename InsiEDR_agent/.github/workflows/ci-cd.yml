@@ -1,0 +1,186 @@
+name: Windows Agent CI and release artifacts
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+    tags: ['v*.*.*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-cd-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref_type != 'tag' }}
+
+jobs:
+  secrets:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      # Repository variable when set, else this pinned digest (gitleaks v8.30.1).
+      GITLEAKS_IMAGE: ${{ vars.GITLEAKS_IMAGE || 'ghcr.io/gitleaks/gitleaks@sha256:c00b6bd0aeb3071cbcb79009cb16a60dd9e0a7c60e2be9ab65d25e6bc8abbb7f' }}
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Scan tracked files and reachable Git history
+        run: |
+          [[ "$GITLEAKS_IMAGE" =~ ^ghcr\.io/gitleaks/gitleaks@sha256:[0-9a-f]{64}$ ]]
+          docker pull "$GITLEAKS_IMAGE"
+          out="$RUNNER_TEMP/gitleaks"; mkdir -p "$out"; chmod 777 "$out"
+          status=0
+          for mode in git dir; do
+            extra=(); [[ "$mode" == git ]] && extra=(--log-opts=--all)
+            # The checkout belongs to the runner user, not the container's: let git read it (safe.directory).
+            docker run --rm --network none -v "$PWD:/repo:ro" -v "$out:/out" -w /repo \
+              -e GIT_CONFIG_COUNT=1 -e GIT_CONFIG_KEY_0=safe.directory -e GIT_CONFIG_VALUE_0='*' "$GITLEAKS_IMAGE" "$mode" \
+              --redact=100 --no-banner --config /repo/.gitleaks.toml "${extra[@]}" \
+              --report-format json --report-path "/out/$mode.json" /repo || status=1
+          done
+          # Findings as annotations (public): rule, file, line, commit. Secret values are redacted.
+          for mode in git dir; do
+            [[ -s "$out/$mode.json" ]] || continue
+            jq -r --arg m "$mode" 'length as $n | "::warning::gitleaks \($m): \($n) finding(s)",
+              (.[:25][] | "::error file=\(.File),line=\(.StartLine)::\($m) \(.RuleID) commit \((.Commit // "-")[:8]) \((.Date // "")[:10]) fingerprint \(.Fingerprint)")' \
+              "$out/$mode.json"
+          done
+          exit "$status"
+
+  windows:
+    runs-on: windows-2022
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          persist-credentials: false
+      - name: Install Rust toolchain
+        id: rust
+        run: |
+          rustup toolchain install stable --profile minimal --component clippy
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $version = rustc +stable --version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          "version=$($version.Split(' ')[1])" >> $env:GITHUB_OUTPUT
+      - name: Cache Cargo downloads and compiled outputs
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          key: ${{ runner.os }}-${{ runner.arch }}-cargo-${{ steps.rust.outputs.version }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'crates/**/Cargo.toml') }}
+      - name: Run cargo clippy
+        run: |
+          cargo +stable clippy --locked --workspace --all-targets --message-format short 2>&1 | Tee-Object -FilePath step.log
+          $code = $LASTEXITCODE
+          if ($code -ne 0) {
+            # Annotations are readable without signing in to GitHub; logs are not.
+            Select-String -Path step.log -Pattern ': error' | Select-Object -First 9 | ForEach-Object { "::error title=Run cargo clippy::$($_.Line)" }
+            exit $code
+          }
+      - name: Run cargo test
+        run: |
+          # One failing test file must not hide the results of the files after it.
+          cargo +stable test --locked --workspace --no-fail-fast 2>&1 | Tee-Object -FilePath step.log
+          $code = $LASTEXITCODE
+          if ($code -ne 0) {
+            # Annotations are readable without signing in to GitHub; logs are not.
+            Select-String -CaseSensitive -Path step.log -Pattern 'panicked at|^test .* FAILED$|^error|left:|right:' | Select-Object -First 20 | ForEach-Object { "::error title=Run cargo test::$($_.Line)" }
+            exit $code
+          }
+      # From here on every step also runs after a failed test, so one run shows everything that is wrong.
+      - name: Build the release binaries
+        if: success() || failure()
+        run: cargo +stable build --release --locked --workspace
+      - name: Package unsigned Windows binaries with checksums
+        if: success() || failure()
+        run: |
+          New-Item -ItemType Directory -Path release
+          foreach ($name in @('insiedr-broker.exe', 'insiedr-service.exe', 'insiedr-updater.exe', 'insiedr_amsi.dll')) {
+            Copy-Item -LiteralPath "target/release/$name" -Destination release -ErrorAction Stop
+          }
+          foreach ($name in @('agent_config.json', 'install.bat', 'uninstall.bat', 'status.bat', 'detect.ps1', 'INSTRUCTIONS.txt')) {
+            Copy-Item -LiteralPath "deploy/InsiEDR-Package/$name" -Destination release -ErrorAction Stop
+          }
+          Get-ChildItem release -File | Sort-Object Name | Get-FileHash -Algorithm SHA256 |
+            ForEach-Object { "$($_.Hash)  $(Split-Path -Leaf $_.Path)" } |
+            Set-Content release/SHA256SUMS.txt -Encoding ascii
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: unsigned-windows-agent
+          path: release/
+          if-no-files-found: error
+          retention-days: 14
+      - name: Controlled activity against the live collectors
+        if: success() || failure()
+        run: cargo +stable test --locked --test live_collectors -- --ignored --nocapture --test-threads=1
+      - name: Install, encrypt, permissions, crash recovery, resource use and uninstall of the packaged service
+        if: success() || failure()
+        shell: powershell
+        run: ./tests/ci/service_lifecycle.ps1 -PackageDir (Resolve-Path release).Path
+      - name: Audit Cargo.lock
+        if: success() || failure()
+        run: |
+          cargo +stable install cargo-audit --locked --version 0.22.2
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo +stable audit
+
+  stress:
+    runs-on: windows-2022
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          persist-credentials: false
+      - name: Install Rust toolchain
+        id: rust
+        run: |
+          rustup toolchain install stable --profile minimal
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          "version=$((rustc +stable --version).Split(' ')[1])" >> $env:GITHUB_OUTPUT
+      - name: Cache Cargo downloads and compiled outputs
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          key: ${{ runner.os }}-${{ runner.arch }}-cargo-${{ steps.rust.outputs.version }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'crates/**/Cargo.toml') }}
+      - run: cargo +stable build --release --locked --workspace
+      - name: Load the installed agent and compare its log with what really happened
+        shell: powershell
+        run: |
+          Copy-Item target/release/insiedr-*.exe, target/release/insiedr_amsi.dll deploy/InsiEDR-Package -Force
+          ./tests/ci/service_stress.ps1 -PackageDir (Resolve-Path deploy/InsiEDR-Package).Path
+
+  release-notes:
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    needs: [secrets, windows, stress]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: unsigned-windows-agent
+          path: release
+      - name: Create the draft release for signing and verification
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          [[ "$GITHUB_REF_NAME" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]
+          git merge-base --is-ancestor "$GITHUB_SHA" origin/main
+          if ! gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            zip -j "insiedr-agent-$GITHUB_REF_NAME-unsigned.zip" release/*
+            gh release create "$GITHUB_REF_NAME" "insiedr-agent-$GITHUB_REF_NAME-unsigned.zip" --verify-tag --draft --generate-notes --notes "Unsigned CI artifacts. Sign and replace this archive before publication."
+          fi

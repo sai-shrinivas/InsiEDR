@@ -1,0 +1,416 @@
+# Single Linux host: 12 cores, >=12 GB physical RAM, mechanical HDD.
+# See docs/DEPLOYMENT_12GB_HDD.md before upgrading an existing deployment.
+#
+# Overlay order (E1/F17): docker compose -f docker-compose.yml [-f docker-compose.kafka.yml]
+#   [-f docker-compose.sds.yml] [-f docker-compose.monitoring.yml] up -d --build
+# The backend image builds the dashboard (Dockerfile stage 1); nothing on the host is mounted over it.
+# Every long-running service has a healthcheck, mem_limit, restart and log rotation; services labelled
+# autoheal=true are restarted by the autoheal service when Docker reports them unhealthy.
+x-service-defaults: &service-defaults
+  restart: unless-stopped
+  security_opt:
+    - no-new-privileges:true
+  logging:
+    driver: json-file
+    options:
+      max-size: "20m"
+      max-file: "3"
+
+# E1: containers carrying autoheal=true are restarted by the autoheal service when unhealthy.
+# autoheal.stop.timeout matches each service's stop_grace_period so databases shut down cleanly.
+x-autoheal: &autoheal
+  autoheal: "true"
+
+services:
+  autoheal:
+    <<: *service-defaults
+    # Restarts containers whose healthcheck reports "unhealthy"; restart: only covers exits.
+    image: willfarrell/autoheal:1.2.0
+    network_mode: none
+    mem_limit: 64m
+    memswap_limit: 64m
+    cpus: 0.1
+    pids_limit: 32
+    deploy:
+      resources:
+        limits: {cpus: "0.1", memory: 64m, pids: 32}
+    environment:
+      AUTOHEAL_CONTAINER_LABEL: autoheal
+      AUTOHEAL_INTERVAL: "10"
+      # Leave the stack alone for 2 minutes after the watcher (or the VM) starts.
+      AUTOHEAL_START_PERIOD: "120"
+      AUTOHEAL_DEFAULT_STOP_TIMEOUT: "30"
+      CURL_TIMEOUT: "30"
+    volumes:
+      # Read-only stops the socket file being replaced; it does not limit the Docker API.
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf --max-time 5 --unix-socket /var/run/docker.sock http://localhost/_ping >/dev/null"]
+      interval: 60s
+      timeout: 10s
+      start_period: 30s
+      retries: 3
+
+  # Local MinIO shares the single host HDD and is only for local SDS validation.
+  # Production archival durability requires physically independent off-host storage.
+  minio:
+    <<: *service-defaults
+    profiles: [sds]
+    image: ${SDS_MINIO_IMAGE:-quay.io/minio/minio:RELEASE.2025-09-07T16-13-09Z}
+    entrypoint: [/bin/sh, -ec]
+    command:
+      - |
+        : "$${MINIO_ROOT_USER:?Set SDS_MINIO_ROOT_USER}"
+        : "$${MINIO_ROOT_PASSWORD:?Set SDS_MINIO_ROOT_PASSWORD}"
+        exec minio server /data --console-address :9001
+    environment:
+      MINIO_ROOT_USER: ${SDS_MINIO_ROOT_USER:-}
+      MINIO_ROOT_PASSWORD: ${SDS_MINIO_ROOT_PASSWORD:-}
+    volumes:
+      - sds_objects:/data
+    networks: [data]
+    cpus: 1.0
+    mem_limit: 512m
+    memswap_limit: 512m
+    pids_limit: 256
+    deploy:
+      resources:
+        limits: {cpus: "1.0", memory: 512m, pids: 256}
+    labels:
+      <<: *autoheal
+      autoheal.stop.timeout: "30"
+    healthcheck:
+      test: ["CMD", "mc", "ready", "local"]
+      interval: 30s
+      timeout: 10s
+      start_period: 60s
+      retries: 5
+
+  minio-init:
+    # One-shot bucket bootstrap: no restart and no healthcheck.
+    <<: *service-defaults
+    restart: "no"
+    profiles: [sds]
+    image: ${SDS_MC_IMAGE:-quay.io/minio/mc:RELEASE.2025-08-13T08-35-41Z}
+    mem_limit: 128m
+    memswap_limit: 128m
+    healthcheck:
+      disable: true
+    depends_on:
+      - minio
+    entrypoint: [/bin/sh, /bootstrap/init.sh]
+    environment:
+      SDS_ROOT_USER: ${SDS_MINIO_ROOT_USER:-}
+      SDS_ROOT_PASSWORD: ${SDS_MINIO_ROOT_PASSWORD:-}
+      SDS_ARCHIVE_ACCESS_KEY: ${SDS_ARCHIVE_ACCESS_KEY:-}
+      SDS_ARCHIVE_SECRET_KEY: ${SDS_ARCHIVE_SECRET_KEY:-}
+      SDS_CLICKHOUSE_ACCESS_KEY: ${SDS_CLICKHOUSE_ACCESS_KEY:-}
+      SDS_CLICKHOUSE_SECRET_KEY: ${SDS_CLICKHOUSE_SECRET_KEY:-}
+    volumes:
+      - ./deploy/sds:/bootstrap:ro
+    networks: [data]
+
+  db:
+    <<: *service-defaults
+    image: postgres:16-alpine
+    cpus: 2.5
+    mem_limit: 4096m
+    mem_reservation: 2048m
+    memswap_limit: 4096m
+    pids_limit: 256
+    shm_size: 512m
+    deploy:
+      resources:
+        limits: {cpus: "2.5", memory: 4096m, pids: 256}
+        reservations: {memory: 2048m}
+    command:
+      - postgres
+      - -c
+      - password_encryption=scram-sha-256
+      - -c
+      - shared_buffers=1024MB
+      - -c
+      - effective_cache_size=3072MB
+      - -c
+      - work_mem=16MB
+      - -c
+      - maintenance_work_mem=256MB
+      - -c
+      - autovacuum_work_mem=128MB
+      - -c
+      - max_connections=40
+      - -c
+      - max_parallel_workers_per_gather=0
+      - -c
+      - checkpoint_timeout=15min
+      - -c
+      - checkpoint_completion_target=0.9
+      - -c
+      - min_wal_size=256MB
+      - -c
+      - max_wal_size=2GB
+      - -c
+      - wal_buffers=16MB
+      - -c
+      - wal_compression=lz4
+      - -c
+      - wal_writer_delay=200ms
+      - -c
+      - commit_delay=10000
+      - -c
+      - commit_siblings=2
+      - -c
+      - random_page_cost=8
+      - -c
+      - effective_io_concurrency=1
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-insiedr}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+      POSTGRES_DB: ${POSTGRES_DB:-insiedr_db}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    networks: [data]
+    stop_grace_period: 120s
+    labels:
+      <<: *autoheal
+      autoheal.stop.timeout: "120"
+    healthcheck:
+      test: ["CMD-SHELL", 'pg_isready -U "$${POSTGRES_USER}" -d "$${POSTGRES_DB}"']
+      interval: 30s
+      timeout: 10s
+      # WAL replay after a crash can take minutes on the HDD; failures inside this window do not count.
+      start_period: 600s
+      retries: 5
+
+  redis:
+    <<: *service-defaults
+    image: redis:7-alpine
+    cpus: 1.0
+    # maxmemory is 512 MB; 1 GB leaves room for the AOF-rewrite fork (RAM budget, E1).
+    mem_limit: 1024m
+    mem_reservation: 512m
+    memswap_limit: 1024m
+    pids_limit: 128
+    deploy:
+      resources:
+        limits: {cpus: "1.0", memory: 1024m, pids: 128}
+        reservations: {memory: 512m}
+    command: [
+      "redis-server",
+      "--requirepass", "${REDIS_PASSWORD:?Set REDIS_PASSWORD in .env}",
+      "--save", "",
+      "--appendonly", "yes",
+      "--appendfsync", "everysec",
+      "--no-appendfsync-on-rewrite", "no",
+      "--auto-aof-rewrite-percentage", "100",
+      "--auto-aof-rewrite-min-size", "256mb",
+      "--loglevel", "warning",
+      "--maxmemory", "512mb",
+      "--maxmemory-policy", "noeviction"
+    ]
+    environment:
+      REDISCLI_AUTH: ${REDIS_PASSWORD:?Set REDIS_PASSWORD in .env}
+    volumes:
+      - redis_data:/data
+    networks: [data]
+    stop_grace_period: 120s
+    labels:
+      <<: *autoheal
+      autoheal.stop.timeout: "120"
+    healthcheck:
+      test: ["CMD-SHELL", 'test "$$(redis-cli --raw ping)" = PONG']
+      interval: 30s
+      timeout: 10s
+      start_period: 180s
+      retries: 5
+
+  clickhouse:
+    <<: *service-defaults
+    image: clickhouse/clickhouse-server:24.3-alpine
+    cpus: 4.0
+    mem_limit: 4096m
+    mem_reservation: 2048m
+    memswap_limit: 4096m
+    pids_limit: 512
+    deploy:
+      resources:
+        limits: {cpus: "4.0", memory: 4096m, pids: 512}
+        reservations: {memory: 2048m}
+    environment:
+      CLICKHOUSE_DB: ${CLICKHOUSE_DB:-insiedr_analytics}
+      CLICKHOUSE_USER: ${CLICKHOUSE_USER:-default}
+      CLICKHOUSE_PASSWORD: ${CLICKHOUSE_PASSWORD:?Set CLICKHOUSE_PASSWORD in .env}
+      CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT: 1
+    volumes:
+      - clickhouse_data:/var/lib/clickhouse
+      - clickhouse_logs:/var/log/clickhouse-server
+      - ./server/storage/clickhouse_schema.sql:/docker-entrypoint-initdb.d/01_schema.sql:ro
+      - ./deploy/clickhouse/low-memory.xml:/etc/clickhouse-server/config.d/low-memory.xml:ro
+      - ./deploy/clickhouse/query-limits.xml:/etc/clickhouse-server/users.d/query-limits.xml:ro
+      # E1: BACKUP ... TO File('/backups/...') from scripts/ops/backup.sh. Put INSIEDR_BACKUP_DIR on a
+      # different disk and make <dir>/clickhouse writable by UID 101 (see scripts/ops/restore.md).
+      - ./deploy/clickhouse/backups.xml:/etc/clickhouse-server/config.d/backups.xml:ro
+      - ${INSIEDR_BACKUP_DIR:-./backups}/clickhouse:/backups
+    networks: [data]
+    stop_grace_period: 120s
+    labels:
+      <<: *autoheal
+      autoheal.stop.timeout: "120"
+    healthcheck:
+      test: ["CMD-SHELL", 'wget -q --spider http://localhost:8123/ping || clickhouse-client --user "$${CLICKHOUSE_USER:-default}" --password "$${CLICKHOUSE_PASSWORD}" --query "SELECT 1"']
+      interval: 10s
+      timeout: 5s
+      # Loading parts from the HDD after an unclean stop can be slow.
+      start_period: 300s
+      retries: 5
+
+  backend:
+    <<: *service-defaults
+    build: .
+    init: true
+    cpus: 3.0
+    mem_limit: 2048m
+    mem_reservation: 1024m
+    memswap_limit: 2048m
+    pids_limit: 256
+    deploy:
+      resources:
+        limits: {cpus: "3.0", memory: 2048m, pids: 256}
+        reservations: {memory: 1024m}
+    cap_drop: [ALL]
+    read_only: true
+    tmpfs:
+      - /tmp:size=64m,mode=1777
+    stop_grace_period: 90s
+    labels:
+      <<: *autoheal
+      autoheal.stop.timeout: "90"
+    # E1: liveness, not readiness. /api/health/live is async, so a blocked event loop fails it and autoheal
+    # restarts the backend within about 60 s (3 x 15 s + the 10 s watcher interval). A database outage
+    # fails readiness only; that is alerted (E2 health-probes) but does not restart the backend.
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:5000/api/health/live', timeout=4)"]
+      interval: 15s
+      timeout: 5s
+      start_period: 180s
+      retries: 3
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      clickhouse:
+        condition: service_healthy
+    env_file:
+      - .env
+    environment:
+      # Prefixed variables override local-development values from env_file.
+      INSIEDR_DATABASE_DSN: postgresql://${POSTGRES_USER:-insiedr}:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}@db:5432/${POSTGRES_DB:-insiedr_db}
+      INSIEDR_REDIS_URL: redis://:${REDIS_PASSWORD:?Set REDIS_PASSWORD in .env}@redis:6379/0
+      INSIEDR_REDIS_SSL: "false"
+      INSIEDR_INGEST_CONCURRENCY: ${INSIEDR_INGEST_CONCURRENCY:-16}
+      INSIEDR_ENABLE_STARTUP_BACKFILL: "false"
+      INSIEDR_PG_POOL_MIN: "2"
+      INSIEDR_PG_POOL_MAX: "16"
+      INSIEDR_PG_POOL_WAIT_SECONDS: ${INSIEDR_PG_POOL_WAIT_SECONDS:-10}
+      INSIEDR_OUTBOX_POLL_SECONDS: ${INSIEDR_OUTBOX_POLL_SECONDS:-10}
+      INSIEDR_OUTBOX_BATCH_MIN: ${INSIEDR_OUTBOX_BATCH_MIN:-256}
+      INSIEDR_OUTBOX_BATCH_MAX: ${INSIEDR_OUTBOX_BATCH_MAX:-1024}
+      INSIEDR_OUTBOX_BATCH_BYTES: ${INSIEDR_OUTBOX_BATCH_BYTES:-4194304}
+      INSIEDR_OUTBOX_LEASE_SECONDS: ${INSIEDR_OUTBOX_LEASE_SECONDS:-120}
+      INSIEDR_OUTBOX_RETENTION_HOURS: ${INSIEDR_OUTBOX_RETENTION_HOURS:-24}
+      INSIEDR_MAINTENANCE_ENABLED: ${INSIEDR_MAINTENANCE_ENABLED:-true}
+      INSIEDR_MAINTENANCE_INTERVAL_SECONDS: ${INSIEDR_MAINTENANCE_INTERVAL_SECONDS:-3600}
+      INSIEDR_RETENTION_BATCH_ROWS: ${INSIEDR_RETENTION_BATCH_ROWS:-5000}
+      INSIEDR_MAINTENANCE_RUN_SECONDS: ${INSIEDR_MAINTENANCE_RUN_SECONDS:-120}
+      INSIEDR_CLICKHOUSE_ENABLED: "true"
+      INSIEDR_TELEMETRY_READ_BACKEND: ${INSIEDR_TELEMETRY_READ_BACKEND:-auto}
+      INSIEDR_HOT_WINDOW_MINUTES: ${INSIEDR_HOT_WINDOW_MINUTES:-30}
+      INSIEDR_CH_COLLECTOR_SCHEMA_VERSION: ${INSIEDR_CH_COLLECTOR_SCHEMA_VERSION:-1}
+      INSIEDR_CH_ENDPOINT_EVENTS_ENABLED: ${INSIEDR_CH_ENDPOINT_EVENTS_ENABLED:-false}
+      INSIEDR_CH_ENDPOINT_EVENTS_MODE: ${INSIEDR_CH_ENDPOINT_EVENTS_MODE:-off}
+      INSIEDR_HEARTBEAT_COALESCING_ENABLED: ${INSIEDR_HEARTBEAT_COALESCING_ENABLED:-true}
+      INSIEDR_HEARTBEAT_HISTORY_INTERVAL_SECONDS: ${INSIEDR_HEARTBEAT_HISTORY_INTERVAL_SECONDS:-300}
+      INSIEDR_GLOBAL_QUERY_BUDGET: ${INSIEDR_GLOBAL_QUERY_BUDGET:-3}
+      INSIEDR_CLICKHOUSE_HOST: clickhouse
+      INSIEDR_CLICKHOUSE_PORT: "8123"
+      INSIEDR_CLICKHOUSE_USER: ${CLICKHOUSE_USER:-default}
+      INSIEDR_CLICKHOUSE_PASSWORD: ${CLICKHOUSE_PASSWORD:?Set CLICKHOUSE_PASSWORD in .env}
+      INSIEDR_CLICKHOUSE_DB: ${CLICKHOUSE_DB:-insiedr_analytics}
+      INSIEDR_CLICKHOUSE_SECURE: "false"
+      INSIEDR_CLICKHOUSE_QUERY_TIMEOUT: "12"
+      INSIEDR_CH_ROLLUPS_ENABLED: ${INSIEDR_CH_ROLLUPS_ENABLED:-false}
+      INSIEDR_CLICKHOUSE_MAX_MEMORY: ${INSIEDR_CLICKHOUSE_MAX_MEMORY:-536870912}
+      INSIEDR_CH_BATCH_MAX_ROWS: ${INSIEDR_CH_BATCH_MAX_ROWS:-5000}
+      INSIEDR_CH_BATCH_MAX_BUFFER_ROWS: ${INSIEDR_CH_BATCH_MAX_BUFFER_ROWS:-20000}
+      INSIEDR_CH_BATCH_MAX_BYTES: ${INSIEDR_CH_BATCH_MAX_BYTES:-4194304}
+      INSIEDR_CH_BATCH_MAX_BUFFER_BYTES: ${INSIEDR_CH_BATCH_MAX_BUFFER_BYTES:-16777216}
+      INSIEDR_CH_BATCH_FLUSH_INTERVAL: ${INSIEDR_CH_BATCH_FLUSH_INTERVAL:-10.0}
+      INSIEDR_DLQ_ENABLED: "true"
+      INSIEDR_DLQ_DIR: /app/data/dlq
+      OMP_NUM_THREADS: "1"
+      OPENBLAS_NUM_THREADS: "1"
+      MKL_NUM_THREADS: "1"
+      PYTHONPATH: /app
+      SYSTEM_DEFAULT_PROFILE: ${SYSTEM_DEFAULT_PROFILE:-DEFAULT}
+      ENABLE_CORROBORATION_GUARD: "true"
+      INSIEDR_STORE_PLAINTEXT_PAYLOADS: "${INSIEDR_STORE_PLAINTEXT_PAYLOADS:-false}"
+    volumes:
+      # Keep the existing host DLQ; prepare UID 10001 ownership before rollout.
+      - type: bind
+        source: ./data/dlq
+        target: /app/data/dlq
+        bind:
+          create_host_path: false
+      # F17: no source or dashboard bind mounts. The image (Dockerfile stage 1 builds the dashboard) is the
+      # single source of truth, so `docker compose up -d --build` is the whole deploy.
+    networks: [data, edge]
+
+  nginx:
+    <<: *service-defaults
+    image: nginx:alpine
+    cpus: 0.5
+    mem_limit: 256m
+    mem_reservation: 64m
+    memswap_limit: 256m
+    pids_limit: 128
+    deploy:
+      resources:
+        limits: {cpus: "0.5", memory: 256m, pids: 128}
+        reservations: {memory: 64m}
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./nginx/nginx.conf:/etc/nginx/nginx.conf:ro
+      - ./nginx/certs:/etc/nginx/certs
+      - ./nginx/entrypoint.sh:/entrypoint.sh:ro
+    entrypoint: ["/bin/sh", "/entrypoint.sh"]
+    environment:
+      # F6: CIDRs allowed to open the dashboard (no login). Unset = everyone, with a warning.
+      DASHBOARD_ALLOW_CIDRS: ${DASHBOARD_ALLOW_CIDRS:-}
+    networks: [edge]
+    labels:
+      <<: *autoheal
+      autoheal.stop.timeout: "15"
+    depends_on:
+      backend:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1/api/health/live"]
+      interval: 30s
+      timeout: 10s
+      start_period: 60s
+      retries: 5
+
+networks:
+  data:
+    internal: true
+  edge:
+
+volumes:
+  sds_objects:
+  postgres_data:
+  redis_data:
+  clickhouse_data:
+  clickhouse_logs:

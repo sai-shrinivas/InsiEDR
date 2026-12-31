@@ -1,0 +1,27 @@
+INSIEDR AGENT - INSTALLATION
+============================
+
+Use the complete "unsigned-windows-agent" package from CI. Before lab or production
+rollout, sign the four binaries (via scripts\sign_and_package.ps1) and verify
+SHA256SUMS.txt; see docs\SIGNING_AND_APP_CONTROL.md for WDAC/AppLocker allow-listing.
+Run everything from an elevated prompt (Run as administrator).
+
+One-time per site: put the site AES key (one line, base64 converted locally from the
+server's 64-hex INSIEDR_AES_KEY) in a file named site.key next to install.bat, only
+in the copy given to the site. It is never in Git, CI, or SHA256SUMS.txt.
+
+Install or upgrade (the server URL defaults to the one in agent_config.json):
+  install.bat                               (when site.key and agent.token are next to install.bat)
+  install.bat --agent-token "<TOKEN>"       (instead of the file agent.token)
+  Optional: --server-url http://other-server   --aes-key "<BASE64_KEY>" (instead of site.key)
+            --tls-ca <path to the CA certificate of a private server>
+            --ed25519-pubkey <publisher key for signed updates>
+  An upgrade keeps the existing configuration and unsent data, so it needs no options.
+
+The service starts automatically and restarts at boot and after a crash.
+Check:      status.bat  (or detect.ps1 for Intune / GPO detection)
+Stop/start: stop.bat  /  start.bat   (elevated)
+Uninstall:  uninstall.bat [--silent] [--keep-data]
+
+Configuration: C:\ProgramData\InsiEDR\agent_config.json (administrators only)
+Log:           C:\ProgramData\InsiEDR\logs\insiedr-service.log

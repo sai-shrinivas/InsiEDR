@@ -1,0 +1,55 @@
+﻿services:
+  backend:
+    depends_on: !override
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    environment:
+      INSIEDR_CLICKHOUSE_ENABLED: "false"
+      INSIEDR_TELEMETRY_READ_BACKEND: "postgres"
+      INSIEDR_PG_POOL_MIN: "1"
+      INSIEDR_PG_POOL_MAX: "5"
+      INSIEDR_INGEST_CONCURRENCY: "4"
+      INSIEDR_MAINTENANCE_ENABLED: "false"
+    ports:
+      - "127.0.0.1:5000:5000"
+    #mem_limit: 1536m
+    #memswap_limit: 1536m
+    #cpus: 2.0
+
+  db:
+    #mem_limit: 1536m
+    #memswap_limit: 1536m
+    command:
+      - postgres
+      - -c
+      - password_encryption=scram-sha-256
+      - -c
+      - shared_buffers=256MB
+      - -c
+      - effective_cache_size=768MB
+      - -c
+      - work_mem=4MB
+      - -c
+      - maintenance_work_mem=64MB
+      - -c
+      - autovacuum_work_mem=64MB
+      - -c
+      - max_connections=20
+      - -c
+      - max_parallel_workers_per_gather=0
+
+  redis:
+    #mem_limit: 512m
+    #memswap_limit: 512m
+    command:
+      - redis-server
+      - --requirepass
+      - "${REDIS_PASSWORD:?Set REDIS_PASSWORD in .env}"
+      - --appendonly
+      - "yes"
+      - --maxmemory
+      - 256mb
+      - --maxmemory-policy
+      - noeviction
